@@ -430,8 +430,20 @@ public partial class OrderProcessingService : IOrderProcessingService
         {
             var pickupPoint = await _genericAttributeService.GetAttributeAsync<PickupPoint>(details.Customer,
                 NopCustomerDefaults.SelectedPickupPointAttribute, processPaymentRequest.StoreId);
-            if (_shippingSettings.AllowPickupInStore && pickupPoint != null)
+            var shippingOption = await _genericAttributeService.GetAttributeAsync<ShippingOption>(details.Customer,
+                NopCustomerDefaults.SelectedShippingOptionAttribute, processPaymentRequest.StoreId);
+
+            //a pickup point is usable only when it was persisted with an identifier from a pickup provider
+            var pickupPointSelected = pickupPoint != null &&
+                (!string.IsNullOrWhiteSpace(pickupPoint.Id) || !string.IsNullOrWhiteSpace(pickupPoint.ProviderSystemName));
+            var pickupInStoreRequested = shippingOption?.IsPickupInStore == true;
+
+            if (_shippingSettings.AllowPickupInStore && (pickupPointSelected || pickupInStoreRequested))
             {
+                //INC-007: pickup was selected but the stored pickup point is missing or incomplete
+                if (!pickupPointSelected)
+                    throw new NopException("Pickup point is not provided");
+
                 var country = await _countryService.GetCountryByTwoLetterIsoCodeAsync(pickupPoint.CountryCode);
                 var state = await _stateProvinceService.GetStateProvinceByAbbreviationAsync(pickupPoint.StateAbbreviation, country?.Id);
 
@@ -454,7 +466,10 @@ public partial class OrderProcessingService : IOrderProcessingService
 
                 var shippingAddress = await _customerService.GetCustomerShippingAddressAsync(details.Customer);
 
-                if (!CommonHelper.IsValidEmail(shippingAddress?.Email))
+                if (shippingAddress == null)
+                    throw new NopException("Shipping address is not provided");
+
+                if (!CommonHelper.IsValidEmail(shippingAddress.Email))
                     throw new NopException("Email is not valid");
 
                 //clone shipping address
@@ -464,8 +479,6 @@ public partial class OrderProcessingService : IOrderProcessingService
                     throw new NopException($"Country '{shippingCountry.Name}' is not allowed for shipping");
             }
 
-            var shippingOption = await _genericAttributeService.GetAttributeAsync<ShippingOption>(details.Customer,
-                NopCustomerDefaults.SelectedShippingOptionAttribute, processPaymentRequest.StoreId);
             if (shippingOption != null)
             {
                 details.ShippingMethodName = shippingOption.Name;
