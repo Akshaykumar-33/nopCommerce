@@ -1,9 +1,17 @@
 ﻿using AwesomeAssertions;
+using Nop.Core;
 using Nop.Core.Domain.Catalog;
+using Nop.Core.Domain.Common;
+using Nop.Core.Domain.Customers;
 using Nop.Core.Domain.Orders;
 using Nop.Core.Domain.Payments;
 using Nop.Core.Domain.Shipping;
 using Nop.Data;
+using Nop.Services.Attributes;
+using Nop.Services.Catalog;
+using Nop.Services.Common;
+using Nop.Services.Configuration;
+using Nop.Services.Customers;
 using Nop.Services.Orders;
 using Nop.Services.Payments;
 using Nop.Tests.Nop.Services.Tests.Payments;
@@ -18,9 +26,19 @@ public class OrderProcessingServiceTests : ServiceTest
     private IOrderProcessingService _orderProcessingService;
 
     [OneTimeSetUp]
-    public void SetUp()
+    public async Task SetUp()
     {
         _orderService = GetService<IOrderService>();
+
+        //tests do not run application startup tasks, so shipping attribute converters must be registered explicitly
+        new TypeConverterRegistrationStartUpTask().Execute();
+
+        var settingService = GetService<ISettingService>();
+        var paymentSettings = GetService<PaymentSettings>();
+        if (!paymentSettings.ActivePaymentMethodSystemNames.Contains("Payments.TestMethod"))
+            paymentSettings.ActivePaymentMethodSystemNames.Add("Payments.TestMethod");
+        await settingService.SaveSettingAsync(paymentSettings, x => x.ActivePaymentMethodSystemNames);
+
         _orderProcessingService = GetService<IOrderProcessingService>();
     }
 
@@ -694,5 +712,260 @@ public class OrderProcessingServiceTests : ServiceTest
         await _orderService.InsertRecurringPaymentHistoryAsync(new RecurringPaymentHistory { RecurringPaymentId = rp.Id });
         cyclesRemaining = await _orderProcessingService.GetCyclesRemainingAsync(rp);
         cyclesRemaining.Should().Be(0);
+    }
+
+    [Test]
+    public async Task PlaceOrderShouldRejectPickupInStoreWhenSelectedPickupPointIsMissing()
+    {
+        var context = await PreparePickupCheckoutAsync(pickupPoint: null, pickupInStore: true, assignShippingAddress: false);
+
+        var act = async () => await PlaceOrderForCustomerAsync(context);
+
+        await act.Should().ThrowAsync<NopException>().WithMessage("Pickup point is not provided");
+        await CleanupCheckoutAsync(context);
+    }
+
+    [Test]
+    public async Task PlaceOrderShouldRejectPickupInStoreWhenSelectedPickupPointIsIncomplete()
+    {
+        var context = await PreparePickupCheckoutAsync(pickupPoint: new PickupPoint(), pickupInStore: true, assignShippingAddress: false);
+
+        var act = async () => await PlaceOrderForCustomerAsync(context);
+
+        await act.Should().ThrowAsync<NopException>().WithMessage("Pickup point is not provided");
+        await CleanupCheckoutAsync(context);
+    }
+
+    [Test]
+    public async Task PlaceOrderShouldNotFallBackToShippingAddressWhenPickupPointIsMissing()
+    {
+        var context = await PreparePickupCheckoutAsync(pickupPoint: null, pickupInStore: true, assignShippingAddress: true);
+
+        var act = async () => await PlaceOrderForCustomerAsync(context);
+
+        await act.Should().ThrowAsync<NopException>().WithMessage("Pickup point is not provided");
+        await CleanupCheckoutAsync(context);
+    }
+
+    [Test]
+    public async Task PlaceOrderShouldSucceedForPickupInStoreWhenPickupPointIsSelected()
+    {
+        var pickupPoint = new PickupPoint
+        {
+            Id = "1",
+            Name = "New York store",
+            Address = "21 West 52nd Street",
+            City = "New York",
+            CountryCode = "US",
+            StateAbbreviation = "NY",
+            ZipPostalCode = "10021",
+            ProviderSystemName = "PickupPoint.TestProvider",
+            PickupFee = 1.99m
+        };
+        var context = await PreparePickupCheckoutAsync(pickupPoint, pickupInStore: true, assignShippingAddress: false);
+
+        var result = await PlaceOrderForCustomerAsync(context);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Errors));
+        result.PlacedOrder.Should().NotBeNull();
+        result.PlacedOrder.PickupInStore.Should().BeTrue();
+        result.PlacedOrder.PickupAddressId.Should().NotBeNull();
+        await CleanupCheckoutAsync(context);
+    }
+
+    [Test]
+    public async Task PlaceOrderShouldSucceedForPickupInStoreWhenPickupPointAddressFieldsAreNull()
+    {
+        var pickupPoint = new PickupPoint
+        {
+            Id = "1",
+            Name = "Store without geo data",
+            ProviderSystemName = "PickupPoint.TestProvider"
+        };
+        var context = await PreparePickupCheckoutAsync(pickupPoint, pickupInStore: true, assignShippingAddress: false);
+
+        var result = await PlaceOrderForCustomerAsync(context);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Errors));
+        result.PlacedOrder.PickupInStore.Should().BeTrue();
+        await CleanupCheckoutAsync(context);
+    }
+
+    [Test]
+    public async Task PlaceOrderShouldSucceedForStandardShippingOrders()
+    {
+        var context = await PreparePickupCheckoutAsync(pickupPoint: null, pickupInStore: false, assignShippingAddress: true);
+
+        var result = await PlaceOrderForCustomerAsync(context);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Errors));
+        result.PlacedOrder.PickupInStore.Should().BeFalse();
+        result.PlacedOrder.ShippingAddressId.Should().NotBeNull();
+        await CleanupCheckoutAsync(context);
+    }
+
+    [Test]
+    public async Task PlaceOrderShouldRejectStandardShippingWhenShippingAddressIsMissing()
+    {
+        var context = await PreparePickupCheckoutAsync(pickupPoint: null, pickupInStore: false, assignShippingAddress: false);
+
+        var act = async () => await PlaceOrderForCustomerAsync(context);
+
+        await act.Should().ThrowAsync<NopException>().WithMessage("Shipping address is not provided");
+        await CleanupCheckoutAsync(context);
+    }
+
+    private sealed class CheckoutTestContext
+    {
+        public Customer Customer { get; init; }
+        public Address Address { get; init; }
+        public ShoppingCartItem CartItem { get; init; }
+        public int StoreId { get; init; }
+    }
+
+    private async Task<CheckoutTestContext> PreparePickupCheckoutAsync(PickupPoint pickupPoint, bool pickupInStore, bool assignShippingAddress)
+    {
+        var settingService = GetService<ISettingService>();
+        var shippingSettings = GetService<ShippingSettings>();
+        shippingSettings.AllowPickupInStore = true;
+        if (!shippingSettings.ActiveShippingRateComputationMethodSystemNames.Contains("FixedRateTestShippingRateComputationMethod"))
+            shippingSettings.ActiveShippingRateComputationMethodSystemNames.Add("FixedRateTestShippingRateComputationMethod");
+        if (!shippingSettings.ActivePickupPointProviderSystemNames.Contains("PickupPoint.TestProvider"))
+            shippingSettings.ActivePickupPointProviderSystemNames.Add("PickupPoint.TestProvider");
+        await settingService.SaveSettingAsync(shippingSettings, x => x.AllowPickupInStore);
+        await settingService.SaveSettingAsync(shippingSettings, x => x.ActiveShippingRateComputationMethodSystemNames);
+        await settingService.SaveSettingAsync(shippingSettings, x => x.ActivePickupPointProviderSystemNames);
+
+        var paymentSettings = GetService<PaymentSettings>();
+        if (!paymentSettings.ActivePaymentMethodSystemNames.Contains("Payments.TestMethod"))
+            paymentSettings.ActivePaymentMethodSystemNames.Add("Payments.TestMethod");
+        await settingService.SaveSettingAsync(paymentSettings, x => x.ActivePaymentMethodSystemNames);
+
+        var customerService = GetService<ICustomerService>();
+        var addressService = GetService<IAddressService>();
+        var shoppingCartService = GetService<IShoppingCartService>();
+        var productService = GetService<IProductService>();
+        var genericAttributeService = GetService<IGenericAttributeService>();
+        var store = await GetService<IStoreContext>().GetCurrentStoreAsync();
+
+        var customer = new Customer
+        {
+            CustomerGuid = Guid.NewGuid(),
+            Email = $"inc007-{Guid.NewGuid():N}@nopcommerce.test",
+            Active = true,
+            CreatedOnUtc = DateTime.UtcNow,
+            LastActivityDateUtc = DateTime.UtcNow
+        };
+        await customerService.InsertCustomerAsync(customer);
+
+        var registeredRole = await customerService.GetCustomerRoleBySystemNameAsync(NopCustomerDefaults.RegisteredRoleName);
+        await customerService.AddCustomerRoleMappingAsync(new CustomerCustomerRoleMapping
+        {
+            CustomerId = customer.Id,
+            CustomerRoleId = registeredRole.Id
+        });
+
+        var address = new Address
+        {
+            FirstName = "Pickup",
+            LastName = "Customer",
+            Email = customer.Email,
+            CountryId = 1,
+            StateProvinceId = 1,
+            City = "New York",
+            Address1 = "21 West 52nd Street",
+            ZipPostalCode = "10021",
+            PhoneNumber = "1234567890",
+            CreatedOnUtc = DateTime.UtcNow
+        };
+        await addressService.InsertAddressAsync(address);
+        await customerService.InsertCustomerAddressAsync(customer, address);
+
+        customer.BillingAddressId = address.Id;
+        customer.ShippingAddressId = assignShippingAddress ? address.Id : null;
+        await customerService.UpdateCustomerAsync(customer);
+
+        var product = await productService.GetProductBySkuAsync("FR_451_RB")
+            ?? await GetShippableProductAsync(productService);
+        var addToCartWarnings = await shoppingCartService.AddToCartAsync(customer, product, ShoppingCartType.ShoppingCart, store.Id);
+        addToCartWarnings.Should().BeEmpty();
+
+        var cart = await shoppingCartService.GetShoppingCartAsync(customer, ShoppingCartType.ShoppingCart, store.Id);
+        cart.Should().NotBeEmpty();
+
+        var checkoutAttributeService = GetService<IAttributeService<CheckoutAttribute, CheckoutAttributeValue>>();
+        var checkoutAttributeParser = GetService<IAttributeParser<CheckoutAttribute, CheckoutAttributeValue>>();
+        var checkoutAttributesXml = string.Empty;
+        foreach (var attribute in await checkoutAttributeService.GetAllAttributesAsync())
+        {
+            if (!attribute.IsRequired)
+                continue;
+
+            var values = await checkoutAttributeService.GetAttributeValuesAsync(attribute.Id);
+            var value = values.FirstOrDefault();
+            if (value != null)
+                checkoutAttributesXml = checkoutAttributeParser.AddAttribute(checkoutAttributesXml, attribute, value.Id.ToString());
+        }
+        await genericAttributeService.SaveAttributeAsync(customer, NopCustomerDefaults.CheckoutAttributes, checkoutAttributesXml, store.Id);
+
+        await genericAttributeService.SaveAttributeAsync(customer, NopCustomerDefaults.SelectedPickupPointAttribute, pickupPoint, store.Id);
+
+        var shippingOption = pickupInStore
+            ? new ShippingOption
+            {
+                Name = "Pickup in store",
+                Rate = pickupPoint?.PickupFee ?? decimal.Zero,
+                ShippingRateComputationMethodSystemName = pickupPoint?.ProviderSystemName ?? "PickupPoint.TestProvider",
+                IsPickupInStore = true
+            }
+            : new ShippingOption
+            {
+                Name = "Shipping option 1",
+                Rate = 10m,
+                ShippingRateComputationMethodSystemName = "FixedRateTestShippingRateComputationMethod",
+                IsPickupInStore = false
+            };
+        await genericAttributeService.SaveAttributeAsync(customer, NopCustomerDefaults.SelectedShippingOptionAttribute, shippingOption, store.Id);
+        await genericAttributeService.SaveAttributeAsync(customer, NopCustomerDefaults.SelectedPaymentMethodAttribute, "Payments.TestMethod", store.Id);
+
+        return new CheckoutTestContext
+        {
+            Customer = customer,
+            Address = address,
+            CartItem = cart.First(),
+            StoreId = store.Id
+        };
+    }
+
+    private static async Task<Product> GetShippableProductAsync(IProductService productService)
+    {
+        var product = await productService.GetProductByIdAsync(1);
+        if (product is { Published: true, IsShipEnabled: true, Deleted: false })
+            return product;
+
+        var products = await productService.SearchProductsAsync(showHidden: false);
+        return products.First(p => p.IsShipEnabled && p.Published && !p.Deleted);
+    }
+
+    private async Task<PlaceOrderResult> PlaceOrderForCustomerAsync(CheckoutTestContext context)
+    {
+        var request = new ProcessPaymentRequest
+        {
+            StoreId = context.StoreId,
+            CustomerId = context.Customer.Id,
+            PaymentMethodSystemName = "Payments.TestMethod",
+            OrderGuid = Guid.NewGuid(),
+            OrderGuidGeneratedOnUtc = DateTime.UtcNow
+        };
+
+        return await _orderProcessingService.PlaceOrderAsync(request);
+    }
+
+    private static async Task CleanupCheckoutAsync(CheckoutTestContext context)
+    {
+        var shoppingCartService = GetService<IShoppingCartService>();
+        var cart = await shoppingCartService.GetShoppingCartAsync(context.Customer, ShoppingCartType.ShoppingCart, context.StoreId);
+        foreach (var item in cart)
+            await shoppingCartService.DeleteShoppingCartItemAsync(item);
     }
 }
